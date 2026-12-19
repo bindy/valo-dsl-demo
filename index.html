@@ -4,7 +4,7 @@
 <canvas id="p" width="960" height="640" style="width:960px;height:640px;display:none"></canvas>
 <div id="r">running…</div>
 <script type="module">
-import { initializeValo, createDevice, DisplayListBuilder, Paint, Path, FontCollection, ParagraphBuilder, TextStyle, FillRule, Cap, Join }
+import { initializeValo, createDevice, DisplayListBuilder, Paint, Path, FontCollection, ParagraphBuilder, TextStyle, FillRule, Cap, Join, Shader, ImageFilter }
   from 'https://cdn.jsdelivr.net/npm/valo-web@0.4.1/dist/raw.js';
 
 const scene = await (await fetch('./scene.json')).json();
@@ -12,16 +12,29 @@ const hex = h => [1,3,5].map(i => parseInt(h.slice(i, i+2), 16) / 255);
 const out = { ops: scene.ops.length };
 
 // ---- Canvas2D 预览：同一份指令，浏览器原生渲染（对照图） ----
+function fillStyle2d(ctx, o) {
+  if (typeof o.fill === 'string') return o.fill;
+  const g = o.fill.gradient;
+  const grad = g.type === 'radial' ? ctx.createRadialGradient(g.cx, g.cy, g.r0 || 0, g.cx, g.cy, g.r1)
+                                   : ctx.createLinearGradient(g.x0, g.y0, g.x1, g.y1);
+  for (const [off, hexCol, a] of g.stops) { const [r, gg, b] = hex(hexCol).map(v => Math.round(v * 255)); grad.addColorStop(off, `rgba(${r},${gg},${b},${a ?? 1})`); }
+  return grad;
+}
 function draw2d(ctx) {
   for (const o of scene.ops) {
+    ctx.save();
+    ctx.globalAlpha = o.alpha ?? 1;
+    if (o.blur) ctx.filter = `blur(${o.blur}px)`;
+    if (o.shadow) { ctx.shadowOffsetX = o.shadow.dx; ctx.shadowOffsetY = o.shadow.dy; ctx.shadowBlur = o.shadow.sigma * 2; ctx.shadowColor = o.shadow.color; }
     ctx.beginPath();
     if (o.op === 'rect') ctx.rect(o.x, o.y, o.w, o.h);
     else if (o.op === 'roundRect') ctx.roundRect(o.x, o.y, o.w, o.h, o.r);
     else if (o.op === 'circle') ctx.arc(o.cx, o.cy, o.r, 0, Math.PI * 2);
-    else if (o.op === 'path') { ctx.fillStyle = o.fill || 'transparent'; ctx.strokeStyle = o.stroke || 'transparent'; ctx.lineWidth = o.strokeWidth || 1; ctx.lineCap = 'round'; const p = new Path2D(o.d); if (o.fill) ctx.fill(p); if (o.stroke) ctx.stroke(p); continue; }
-    else if (o.op === 'text') { ctx.fillStyle = o.fill; ctx.font = `${o.size}px "Noto Sans CJK SC", sans-serif`; ctx.textBaseline = 'top'; ctx.fillText(o.text, o.x, o.y); continue; }
-    if (o.fill) { ctx.fillStyle = o.fill; ctx.fill(); }
+    else if (o.op === 'path') { ctx.fillStyle = o.fill ? fillStyle2d(ctx, o) : 'transparent'; ctx.strokeStyle = o.stroke || 'transparent'; ctx.lineWidth = o.strokeWidth || 1; ctx.lineCap = 'round'; const p = new Path2D(o.d); if (o.fill) ctx.fill(p); if (o.stroke) ctx.stroke(p); ctx.restore(); continue; }
+    else if (o.op === 'text') { ctx.fillStyle = fillStyle2d(ctx, o); ctx.font = `${o.size}px "Noto Sans CJK SC", sans-serif`; ctx.textBaseline = 'top'; ctx.fillText(o.text, o.x, o.y); ctx.restore(); continue; }
+    if (o.fill) { ctx.fillStyle = fillStyle2d(ctx, o); ctx.fill(); }
     if (o.stroke) { ctx.strokeStyle = o.stroke; ctx.lineWidth = o.strokeWidth || 1; ctx.stroke(); }
+    ctx.restore();
   }
 }
 const preview = new URLSearchParams(location.search).has('preview');
@@ -42,8 +55,19 @@ if (preview) {
   out.registerFont = fonts.registerFont('NotoSC', bytes, true);
 
   const paintOf = o => {
-    const p = new Paint(...hex(o.fill || o.stroke), 1);
+    const base = typeof o.fill === 'string' ? o.fill : (o.stroke || '#FFFFFF');
+    const p = new Paint(...hex(base), o.alpha ?? 1);
+    if (o.fill && typeof o.fill === 'object') {
+      const g = o.fill.gradient;
+      const offsets = new Float32Array(g.stops.map(s => s[0]));
+      const colors = new Float32Array(g.stops.flatMap(s => [...hex(s[1]), s[2] ?? 1]));
+      p.setShader(g.type === 'radial'
+        ? Shader.radialGradient(g.cx, g.cy, g.r0 || 0, g.cx, g.cy, g.r1, offsets, colors, 0)
+        : Shader.linearGradient(g.x0, g.y0, g.x1, g.y1, offsets, colors, 0));
+    }
     if (o.stroke) p.setStroke(o.strokeWidth || 1, Cap.Round, Join.Round, 4, new Float32Array(), 0);
+    if (o.blur) p.setImageFilter(ImageFilter.blur(o.blur, o.blur));
+    if (o.shadow) p.setImageFilter(ImageFilter.dropShadow(o.shadow.dx, o.shadow.dy, o.shadow.sigma, o.shadow.sigma, ...hex(o.shadow.color), o.shadow.alpha ?? 0.5));
     return p;
   };
   const parsePath = d => {
@@ -69,7 +93,7 @@ if (preview) {
     else if (o.op === 'path') b.drawPath(parsePath(o.d), FillRule.NonZero, paintOf(o));
     else if (o.op === 'text') {
       const style = new TextStyle('NotoSC', o.size);
-      style.setColor(...hex(o.fill), 1);
+      style.setColor(...hex(typeof o.fill === 'string' ? o.fill : o.fill.gradient.stops[0][1]), 1);
       const pb = new ParagraphBuilder(); pb.addText(o.text, style);
       const para = pb.build(fonts); para.layout(600);
       b.drawParagraph(para, o.x, o.y);
