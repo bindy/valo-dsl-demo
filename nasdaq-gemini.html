@@ -1,0 +1,131 @@
+<!doctype html><meta charset="utf-8">
+<title>指令型节点 · valo</title>
+<canvas id="c" width="960" height="640" style="width:960px;height:640px"></canvas>
+<canvas id="p" width="960" height="640" style="width:960px;height:640px;display:none"></canvas>
+<div id="r">running…</div>
+<script type="module">
+import { initializeValo, createDevice, DisplayListBuilder, Paint, Path, FontCollection, ParagraphBuilder, TextStyle, FillRule, Cap, Join, Shader, ImageFilter }
+  from 'https://cdn.jsdelivr.net/npm/valo-web@0.4.1/dist/raw.js';
+
+const scene = await (await fetch('./scene-gemini.json')).json();
+const hex = h => [1,3,5].map(i => parseInt(h.slice(i, i+2), 16) / 255);
+const out = { ops: scene.ops.length };
+
+// ---- Canvas2D 预览：同一份指令，浏览器原生渲染（对照图） ----
+function fillStyle2d(ctx, o) {
+  if (typeof o.fill === 'string') return o.fill;
+  const g = o.fill.gradient;
+  const grad = g.type === 'radial' ? ctx.createRadialGradient(g.cx, g.cy, g.r0 || 0, g.cx, g.cy, g.r1)
+                                   : ctx.createLinearGradient(g.x0, g.y0, g.x1, g.y1);
+  for (const [off, hexCol, a] of g.stops) { const [r, gg, b] = hex(hexCol).map(v => Math.round(v * 255)); grad.addColorStop(off, `rgba(${r},${gg},${b},${a ?? 1})`); }
+  return grad;
+}
+function draw2d(ctx) {
+  for (const o of scene.ops) {
+    ctx.save();
+    ctx.globalAlpha = o.alpha ?? 1;
+    if (o.blur) ctx.filter = `blur(${o.blur}px)`;
+    if (o.shadow) { ctx.shadowOffsetX = o.shadow.dx; ctx.shadowOffsetY = o.shadow.dy; ctx.shadowBlur = o.shadow.sigma * 2; ctx.shadowColor = o.shadow.color; }
+    ctx.beginPath();
+    if (o.op === 'rect') ctx.rect(o.x, o.y, o.w, o.h);
+    else if (o.op === 'roundRect') ctx.roundRect(o.x, o.y, o.w, o.h, o.r);
+    else if (o.op === 'circle') ctx.arc(o.cx, o.cy, o.r, 0, Math.PI * 2);
+    else if (o.op === 'path') { ctx.fillStyle = o.fill ? fillStyle2d(ctx, o) : 'transparent'; ctx.strokeStyle = o.stroke || 'transparent'; ctx.lineWidth = o.strokeWidth || 1; ctx.lineCap = 'round'; const p = new Path2D(o.d); if (o.fill) ctx.fill(p); if (o.stroke) ctx.stroke(p); ctx.restore(); continue; }
+    else if (o.op === 'text') { ctx.fillStyle = fillStyle2d(ctx, o); ctx.font = `${o.size}px "Noto Sans CJK SC", sans-serif`; ctx.textBaseline = 'top'; ctx.fillText(o.text, o.x, o.y); ctx.restore(); continue; }
+    if (o.fill) { ctx.fillStyle = fillStyle2d(ctx, o); ctx.fill(); }
+    if (o.stroke) { ctx.strokeStyle = o.stroke; ctx.lineWidth = o.strokeWidth || 1; ctx.stroke(); }
+    ctx.restore();
+  }
+}
+const preview = new URLSearchParams(location.search).has('preview');
+if (preview) {
+  document.getElementById('c').style.display = 'none';
+  const p = document.getElementById('p'); p.style.display = 'block';
+  draw2d(p.getContext('2d'));
+  out.mode = 'canvas2d-preview';
+  window.__results = out; window.__done = true;
+  document.getElementById('r').textContent = JSON.stringify(out);
+} else {
+  // ---- valo：指令 -> DisplayList ----
+  await initializeValo();
+  const device = await createDevice();
+  const renderer = device.attach(document.getElementById('c'));
+  const fonts = new FontCollection();
+  const bytes = new Uint8Array(await (await fetch('./noto-gemini-subset.ttf')).arrayBuffer());
+  out.registerFont = fonts.registerFont('NotoSC', bytes, true);
+
+  const paintOf = o => {
+    const base = typeof o.fill === 'string' ? o.fill : (o.stroke || '#FFFFFF');
+    const p = new Paint(...hex(base), o.alpha ?? 1);
+    if (o.fill && typeof o.fill === 'object') {
+      const g = o.fill.gradient;
+      const offsets = new Float32Array(g.stops.map(s => s[0]));
+      const colors = new Float32Array(g.stops.flatMap(s => [...hex(s[1]), s[2] ?? 1]));
+      p.setShader(g.type === 'radial'
+        ? Shader.radialGradient(g.cx, g.cy, g.r0 || 0, g.cx, g.cy, g.r1, offsets, colors, 0)
+        : Shader.linearGradient(g.x0, g.y0, g.x1, g.y1, offsets, colors, 0));
+    }
+    if (o.stroke) p.setStroke(o.strokeWidth || 1, Cap.Round, Join.Round, 4, new Float32Array(), 0);
+    if (o.blur) p.setImageFilter(ImageFilter.blur(o.blur, o.blur));
+    if (o.shadow) p.setImageFilter(ImageFilter.dropShadow(o.shadow.dx, o.shadow.dy, o.shadow.sigma, o.shadow.sigma, ...hex(o.shadow.color), o.shadow.alpha ?? 0.5));
+    return p;
+  };
+  const parsePath = d => {
+    const path = new Path();
+    const t = d.match(/[MLCQZ]|-?\d+\.?\d*/g); let i = 0;
+    while (i < t.length) {
+      const c = t[i++];
+      if (c === 'M') path.moveTo(+t[i++], +t[i++]);
+      else if (c === 'L') path.lineTo(+t[i++], +t[i++]);
+      else if (c === 'C') path.bezierCurveTo(+t[i++], +t[i++], +t[i++], +t[i++], +t[i++], +t[i++]);
+      else if (c === 'Q') { const x1=+t[i++], y1=+t[i++], x=+t[i++], y=+t[i++]; path.quadTo ? path.quadTo(x1,y1,x,y) : path.bezierCurveTo(x1,y1,x1,y1,x,y); }
+      else if (c === 'Z') path.close();
+    }
+    return path;
+  };
+
+  const t0 = performance.now();
+  const b = new DisplayListBuilder();
+  for (const o of scene.ops) {
+    if (o.op === 'rect') b.drawRect(o.x, o.y, o.w, o.h, paintOf(o));
+    else if (o.op === 'roundRect') b.drawRoundedRect(o.x, o.y, o.w, o.h, new Float32Array(8).fill(o.r), paintOf(o));
+    else if (o.op === 'circle') b.drawCircle(o.cx, o.cy, o.r, paintOf(o));
+    else if (o.op === 'path') b.drawPath(parsePath(o.d), FillRule.NonZero, paintOf(o));
+    else if (o.op === 'text') {
+      const style = new TextStyle('NotoSC', o.size);
+      style.setColor(...hex(typeof o.fill === 'string' ? o.fill : o.fill.gradient.stops[0][1]), 1);
+      const pb = new ParagraphBuilder(); pb.addText(o.text, style);
+      const para = pb.build(fonts); para.layout(600);
+      b.drawParagraph(para, o.x, o.y);
+      style.free(); pb.free();
+    }
+  }
+  const dl = b.build();
+  out.buildDlMs = +(performance.now() - t0).toFixed(2);
+  out.drawCount = dl.drawCount ?? dl.draw_count;
+
+  // 静态帧 + 缩放动画各跑一段，取统计
+  const stats = [];
+  await new Promise(resolve => {
+    let frames = 0; const start = performance.now();
+    (function tick(now) {
+      const t = (now - start) / 1000;
+      const k = 1 + 0.35 * Math.sin(t * Math.PI); // 1 -> 1.35 -> 1
+      const wb = new DisplayListBuilder();
+      wb.translate(480 - 480 * k, 320 - 320 * k);
+      wb.scale(k, k);
+      wb.drawDisplayList(dl);
+      const frame = wb.build();
+      try { const s = renderer.render(frame, true, 0.93, 0.95, 0.96, 1); if (s) stats.push({ draws: s.draws, drawCalls: s.drawCalls, culled: s.culled, cpuMs: s.cpuMilliseconds }); } catch (e) { out.renderError = String(e); }
+      frame.free(); wb.free();
+      if (++frames < 90) requestAnimationFrame(tick); else resolve();
+    })(performance.now());
+  });
+  const last = stats[stats.length - 1];
+  if (last) out.lastFrame = last;
+  if (stats.length) out.avgCpuMs = +(stats.reduce((a, s) => a + (s.cpuMs || 0), 0) / stats.length).toFixed(2);
+  out.framesRendered = stats.length;
+  window.__results = out; window.__done = true;
+  document.getElementById('r').textContent = JSON.stringify(out);
+}
+</script>
