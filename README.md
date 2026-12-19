@@ -10,3 +10,5 @@
 本地实测（云端虚拟机 SwiftShader 软件渲染，无真 GPU，valo 上屏截图为白、视觉未验证）：
 DL 构建 55.7ms（含中文整形），36 draws / 64 drawCalls，缩放动画 90 帧平均 CPU 2.75ms/帧。
 真 GPU 效果请在自己机器上打开在线版看。
+
+- 纳斯达克海报版（259 条指令）：https://bindy.github.io/valo-dsl-demo/nasdaq.html
